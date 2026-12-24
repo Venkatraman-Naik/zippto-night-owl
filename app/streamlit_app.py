@@ -84,36 +84,46 @@ if not (DATA_DIR / "cost_sheet.json").exists():
     DATA_DIR = REPO_ROOT
 
 
-@st.cache_data(show_spinner="Cleaning orders & allocating night store costs...")
+def _downcast_df(df: pd.DataFrame, cat_cols: tuple[str, ...]) -> pd.DataFrame:
+    for col in cat_cols:
+        if col in df.columns:
+            df[col] = df[col].astype("category")
+    for col in df.select_dtypes(include=["float64"]).columns:
+        df[col] = df[col].astype("float32")
+    for col in df.select_dtypes(include=["int64"]).columns:
+        df[col] = df[col].astype("int32")
+    return df
+
+
+@st.cache_data(show_spinner="Cleaning orders & allocating night store costs...", max_entries=1)
 def get_data(data_dir_str: str):
-    return load_and_clean(data_dir_str)
+    qa, _clean, deliv, refunds, _customers, exp_assign, _stores, cost_sheet = load_and_clean(data_dir_str)
+    deliv = _downcast_df(deliv, ("city_clean", "hour_band", "week_ist", "experiment_group", "store_id"))
+    refunds = _downcast_df(refunds, ("city_clean", "hour_band", "week_ist"))
+    exp_assign = exp_assign[["customer_id", "experiment_group"]].drop_duplicates("customer_id")
+    if "experiment_group" not in deliv.columns:
+        deliv = deliv.merge(exp_assign, on="customer_id", how="left")
+    deliv["experiment_group"] = deliv["experiment_group"].astype(str).fillna("unassigned").astype("category")
+    return qa, deliv, refunds, exp_assign, cost_sheet
 
 
-qa, clean, deliv, refunds, customers, exp_assign, stores, cost_sheet = get_data(str(DATA_DIR))
+qa, deliv, refunds, exp_assign, cost_sheet = get_data(str(DATA_DIR))
 
-launch_deliv = deliv[deliv["since_launch"]].copy()
-if "experiment_group" not in launch_deliv.columns:
-    launch_deliv = launch_deliv.merge(
-        exp_assign[["customer_id", "experiment_group"]], on="customer_id", how="left"
-    )
-launch_refunds = refunds[refunds["since_launch"]].copy()
+launch_mask = deliv["since_launch"].fillna(False)
+launch_deliv = deliv[launch_mask]
+launch_refunds = refunds[refunds["since_launch"].fillna(False)] if "since_launch" in refunds.columns else refunds
 
 # Sidebar filters (native Streamlit controls, always visible)
 st.sidebar.title("🦉 Zippto Night Owl")
 include_pre = st.sidebar.toggle("Include pre-launch (Weeks 1–8)", value=False)
 
-pool_deliv = deliv.copy() if include_pre else launch_deliv.copy()
-if "experiment_group" not in pool_deliv.columns:
-    pool_deliv = pool_deliv.merge(
-        exp_assign[["customer_id", "experiment_group"]], on="customer_id", how="left"
-    )
-pool_deliv["experiment_group"] = pool_deliv["experiment_group"].fillna("unassigned")
+pool_deliv = deliv if include_pre else launch_deliv
 
-city_opts = sorted(pool_deliv["city_clean"].dropna().unique())
+city_opts = sorted(pool_deliv["city_clean"].dropna().unique().tolist())
 band_order = ["00-04 Night", "04-08 Early", "08-12 Morning", "12-16 Lunch", "16-20 Evening", "20-24 Dinner"]
-band_opts = [b for b in band_order if b in set(pool_deliv["hour_band"].dropna())]
-week_opts = sorted(pool_deliv["week_ist"].dropna().unique())
-grp_opts = sorted(pool_deliv["experiment_group"].dropna().unique())
+band_opts = [b for b in band_order if b in set(pool_deliv["hour_band"].dropna().astype(str))]
+week_opts = sorted(pool_deliv["week_ist"].dropna().unique().tolist())
+grp_opts = sorted(pool_deliv["experiment_group"].dropna().unique().tolist())
 
 cities = st.sidebar.multiselect("City", city_opts, default=city_opts)
 bands = st.sidebar.multiselect("Hour Band", band_opts, default=band_opts)
@@ -128,22 +138,22 @@ extra_fee_inr = st.sidebar.slider("Extra night delivery fee (₹)", 0, 60, 0, st
 if st.sidebar.button("Reset Filters", use_container_width=True):
     st.rerun()
 
-f = pool_deliv[
+filter_mask = (
     pool_deliv["city_clean"].isin(cities)
     & pool_deliv["hour_band"].isin(bands)
     & pool_deliv["week_ist"].isin(weeks)
     & pool_deliv["experiment_group"].isin(groups)
-].copy()
+)
+f = pool_deliv[filter_mask]
 
-f_sim = f.copy()
-night_mask = f_sim["is_night"]
-if "store_cost" in f_sim.columns:
-    f_sim.loc[night_mask, "cm_sim"] = (
-        f_sim.loc[night_mask, "cm"]
-        + f_sim.loc[night_mask, "store_cost"] * (night_cost_cut_pct / 100.0)
-        + extra_fee_inr
+cm_series = f["cm"]
+if "store_cost" in f.columns and (night_cost_cut_pct or extra_fee_inr):
+    night_mask = f["is_night"].fillna(False)
+    cm_series = cm_series.where(
+        ~night_mask,
+        f["cm"] + f["store_cost"] * (night_cost_cut_pct / 100.0) + extra_fee_inr,
     )
-f_sim.loc[~night_mask, "cm_sim"] = f_sim.loc[~night_mask, "cm"]
+f_work = f.assign(cm_sim=cm_series)
 
 scope_label = "Weeks 1–16 (Includes Pre-Launch)" if include_pre else "Weeks 9–16 (Post-Launch)"
 
@@ -184,14 +194,16 @@ def render_ai_copilot():
     prompt_to_run = user_msg or st.session_state.pending_ai_prompt
     if prompt_to_run:
         st.session_state.pending_ai_prompt = None
-        summary, fig, sql = answer_question(prompt_to_run, f, launch_deliv, launch_refunds, exp_assign, qa)
+        summary, fig, sql = answer_question(prompt_to_run, f_work, launch_deliv, launch_refunds, exp_assign, qa)
         st.session_state.chat_history.append({
             "q": prompt_to_run,
             "summary": summary,
-            "fig": fig,
+            "fig": fig if show_ai_graphs else None,
+            "has_fig": fig is not None,
             "sql": sql,
             "show_fig": False,
         })
+        st.session_state.chat_history = st.session_state.chat_history[-4:]
 
     c1, c2 = st.columns(2)
     if c1.button("Clear chat", use_container_width=True, key="ai_clear_btn"):
@@ -209,13 +221,19 @@ def render_ai_copilot():
             st.write(item["q"])
         with st.chat_message("assistant"):
             st.markdown(item["summary"])
-            if item["fig"] is not None:
+            if item.get("has_fig"):
                 if not show_ai_graphs:
                     lbl = "Hide graph" if item.get("show_fig") else "View graph"
                     if st.button(lbl, key=f"ai_toggle_fig_{msg_id}"):
-                        st.session_state.chat_history[orig_idx]["show_fig"] = not item.get("show_fig", False)
+                        next_show = not item.get("show_fig", False)
+                        item["show_fig"] = next_show
+                        if next_show and item.get("fig") is None:
+                            _, built_fig, _ = answer_question(
+                                item["q"], f_work, launch_deliv, launch_refunds, exp_assign, qa
+                            )
+                            item["fig"] = built_fig
                         st.rerun()
-                if show_ai_graphs or item.get("show_fig"):
+                if (show_ai_graphs or item.get("show_fig")) and item.get("fig") is not None:
                     st.plotly_chart(item["fig"], use_container_width=True, key=f"ai_fig_{msg_id}")
             with st.expander("View SQL"):
                 st.code(item["sql"], language="sql")
@@ -228,27 +246,27 @@ if st.session_state.ai_drawer_open and hasattr(st, "dialog"):
     ai_dialog()
 
 # 6 Mandatory KPIs (native st.metric so nothing clips or detaches)
-night_f = f[f["is_night"]]
+night_f = f_work[f_work["is_night"].fillna(False)]
 repeat_rate = (
-    night_f.groupby("customer_id")["order_id"].count().ge(2).mean() * 100
+    night_f.groupby("customer_id", observed=False)["order_id"].count().ge(2).mean() * 100
     if not night_f.empty else 0.0
 )
-gmv_total = float(f["gmv"].sum()) if len(f) else 0.0
+gmv_total = float(f_work["gmv"].sum()) if len(f_work) else 0.0
 gmv_compact = (
     f"₹{gmv_total / 1e7:.2f} Cr" if abs(gmv_total) >= 1e7
     else (f"₹{gmv_total / 1e5:.2f} L" if abs(gmv_total) >= 1e5 else f"₹{gmv_total:,.0f}")
 )
-cm_base = float(f["cm"].mean()) if len(f) else 0.0
-cm_sim_val = float(f_sim["cm_sim"].mean()) if len(f_sim) else 0.0
+cm_base = float(f_work["cm"].mean()) if len(f_work) else 0.0
+cm_sim_val = float(f_work["cm_sim"].mean()) if len(f_work) else 0.0
 cm_delta = f"{cm_sim_val - cm_base:+.2f} sim" if (night_cost_cut_pct or extra_fee_inr) else None
 
 k1, k2, k3, k4, k5, k6 = st.columns(6)
-k1.metric("Orders", f"{len(f):,}")
+k1.metric("Orders", f"{len(f_work):,}")
 k2.metric("GMV", gmv_compact, help=f"₹{gmv_total:,.2f}")
-k3.metric("AOV", f"₹{f['gmv'].mean():.2f}" if len(f) else "₹0.00")
-k4.metric("CM / Order", f"₹{cm_sim_val:.2f}" if len(f) else "₹0.00", delta=cm_delta)
+k3.metric("AOV", f"₹{f_work['gmv'].mean():.2f}" if len(f_work) else "₹0.00")
+k4.metric("CM / Order", f"₹{cm_sim_val:.2f}" if len(f_work) else "₹0.00", delta=cm_delta)
 k5.metric("Night Repeat %", f"{repeat_rate:.2f}%")
-k6.metric("On-Time %", f"{f['on_time'].mean() * 100:.2f}%" if len(f) else "0.00%")
+k6.metric("On-Time %", f"{f_work['on_time'].mean() * 100:.2f}%" if len(f_work) else "0.00%")
 
 # Main tabs (native Streamlit tabs, always clickable)
 tab_studio, tab_exp, tab_stores, tab_qa = st.tabs([
@@ -269,19 +287,19 @@ with tab_studio:
         )
     with ctrl_r:
         csv_bytes = (
-            f[["order_id", "city_clean", "store_id", "week_ist", "hour_band", "gmv", "cm", "on_time"]]
+            f_work[["order_id", "city_clean", "store_id", "week_ist", "hour_band", "gmv", "cm", "on_time"]]
             .head(5000).to_csv(index=False).encode("utf-8")
         )
         st.download_button("Export Sample CSV", csv_bytes, file_name="zippto_filtered_sample.csv", use_container_width=True)
 
-    if f.empty:
+    if f_work.empty:
         st.info("No rows match current filters.")
     else:
         g_col, d_col = st.columns([1.25, 1])
         with g_col:
             if chart_mode == "Hour-Band CM":
                 hb = (
-                    f_sim.groupby("hour_band", as_index=False)
+                    f_work.groupby("hour_band", observed=False, as_index=False)
                     .agg(orders=("order_id", "count"), aov=("gmv", "mean"), cm_per_order=("cm_sim", "mean"))
                 )
                 hb["order_cat"] = pd.Categorical(hb["hour_band"], categories=band_order, ordered=True)
@@ -299,7 +317,7 @@ with tab_studio:
                 table_df = hb[["hour_band", "orders", "aov", "cm_per_order"]]
 
             elif chart_mode == "City × Hour Heatmap":
-                piv = f_sim.pivot_table(index="city_clean", columns="hour_band", values="cm_sim", aggfunc="mean")
+                piv = f_work.pivot_table(index="city_clean", columns="hour_band", values="cm_sim", aggfunc="mean", observed=False)
                 cols = [b for b in band_order if b in piv.columns]
                 piv = piv[cols]
                 fig = px.imshow(
@@ -311,7 +329,11 @@ with tab_studio:
                 table_df = piv.reset_index()
 
             elif chart_mode == "Weekly Volume & GMV":
-                wk = f.groupby("week_ist", as_index=False).agg(orders=("order_id", "count"), gmv=("gmv", "sum")).sort_values("week_ist")
+                wk = (
+                    f_work.groupby("week_ist", observed=False, as_index=False)
+                    .agg(orders=("order_id", "count"), gmv=("gmv", "sum"))
+                    .sort_values("week_ist")
+                )
                 fig = go.Figure()
                 fig.add_bar(x=wk["week_ist"], y=wk["orders"], name="Orders", marker_color="#6d28d9")
                 fig.add_trace(
@@ -331,13 +353,14 @@ with tab_studio:
                 table_df = wk
 
             else:
-                night_s, day_s = f[f["is_night"]], f[~f["is_night"]]
+                night_s = f_work[f_work["is_night"].fillna(False)]
+                day_s = f_work[~f_work["is_night"].fillna(False)]
                 bridge = pd.DataFrame({
                     "Segment": ["Night (00–04)", "Day (04–24)", "Blended"],
-                    "Net Rev": [night_s["net_rev"].mean() if len(night_s) else 0, day_s["net_rev"].mean() if len(day_s) else 0, f["net_rev"].mean() if len(f) else 0],
-                    "Rider": [-(night_s["rider_cost"].mean() if len(night_s) else 0), -(day_s["rider_cost"].mean() if len(day_s) else 0), -(f["rider_cost"].mean() if len(f) else 0)],
-                    "Store Overhead": [-(night_s["store_cost"].mean() if len(night_s) else 0), -(day_s["store_cost"].mean() if len(day_s) else 0), -(f["store_cost"].mean() if len(f) else 0)],
-                    "CM / Order": [night_s["cm"].mean() if len(night_s) else 0, day_s["cm"].mean() if len(day_s) else 0, f["cm"].mean() if len(f) else 0],
+                    "Net Rev": [night_s["net_rev"].mean() if len(night_s) else 0, day_s["net_rev"].mean() if len(day_s) else 0, f_work["net_rev"].mean() if len(f_work) else 0],
+                    "Rider": [-(night_s["rider_cost"].mean() if len(night_s) else 0), -(day_s["rider_cost"].mean() if len(day_s) else 0), -(f_work["rider_cost"].mean() if len(f_work) else 0)],
+                    "Store Overhead": [-(night_s["store_cost"].mean() if len(night_s) else 0), -(day_s["store_cost"].mean() if len(day_s) else 0), -(f_work["store_cost"].mean() if len(f_work) else 0)],
+                    "CM / Order": [night_s["cm"].mean() if len(night_s) else 0, day_s["cm"].mean() if len(day_s) else 0, f_work["cm"].mean() if len(f_work) else 0],
                 })
                 fig = px.bar(
                     bridge.melt(id_vars="Segment", var_name="Component", value_name="INR"),
@@ -352,9 +375,9 @@ with tab_studio:
             st.dataframe(table_df, use_container_width=True, height=420)
 
 with tab_exp:
-    night_exp = launch_deliv[launch_deliv["is_night"] & launch_deliv["experiment_group"].notna()].copy()
+    night_exp = launch_deliv[launch_deliv["is_night"].fillna(False) & launch_deliv["experiment_group"].notna()]
     users = exp_assign.groupby("experiment_group")["customer_id"].nunique()
-    wk = night_exp.groupby(["week_ist", "experiment_group"])["order_id"].count().unstack(fill_value=0)
+    wk = night_exp.groupby(["week_ist", "experiment_group"], observed=False)["order_id"].count().unstack(fill_value=0)
     for grp in ["free_delivery", "control"]:
         if grp not in wk.columns:
             wk[grp] = 0
@@ -374,7 +397,7 @@ with tab_exp:
 
 with tab_stores:
     drill = (
-        f_sim.groupby(["city_clean", "store_id"], as_index=False)
+        f_work.groupby(["city_clean", "store_id"], observed=False, as_index=False)
         .agg(
             orders=("order_id", "count"), gmv=("gmv", "sum"),
             cm_per_order=("cm_sim", "mean"), on_time_pct=("on_time", lambda s: s.mean() * 100),
@@ -399,7 +422,7 @@ st.markdown(
     <div class="insight-box">
       <b>Key Takeaway:</b> Daytime bands remain profitable, while <b>00–04 Night CM/order</b> is
       <b>₹{night_cm_val:.2f}</b> (baseline) with <b>{repeat_rate:.2f}%</b> night repeat rate and
-      <b>{f['on_time'].mean() * 100 if len(f) else 0:.2f}%</b> on-time delivery.
+      <b>{f_work['on_time'].mean() * 100 if len(f_work) else 0:.2f}%</b> on-time delivery.
     </div>
     """,
     unsafe_allow_html=True,
